@@ -44,7 +44,7 @@
     "@koa/router": "^15.3.1",
     "@mapbox/tilelive": "^6.1.1",
     "@maplibre/maplibre-gl-native": "^6.4.0",
-    "@math.gl/web-mercator": "^3.6.3",
+    "@math.gl/web-mercator": "^4.1.0",
     "generic-pool": "^3.9.0",
     "koa": "^2.15.5",
     "koa-bodyparser": "^4.3.0",
