@@ -5,7 +5,7 @@
 # so the renderer cannot load there.
 FROM hsldevcom/infodevops-docker-base-images:1.1.0-24-node AS node
 
-FROM ubuntu:24.04 AS production
+FROM ubuntu:25.10 AS production
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
