@@ -53,7 +53,7 @@
     "p-every": "^2.0.0",
     "proj4": "^2.8.1",
     "request": "^2.88.2",
-    "requestretry": "^7.1.0",
+    "requestretry": "^8.0.0",
     "sharp": "^0.35.4",
     "string-hash": "^1.1.3"
   },
