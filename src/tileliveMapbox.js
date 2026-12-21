@@ -5,16 +5,42 @@ const url = require('url');
 const fs = require('fs');
 const { createPool } = require('generic-pool');
 const N_CPUS = require('os').cpus().length;
+const { createLogger } = require('./logger');
+const { createUpstreamLog } = require('./upstreamLog');
+
+const log = createLogger('maplibre');
+
+const MAX_ATTEMPTS = 5;
+const SLOW_REQUEST_MS = 30 * 1000;
+
+// Messages from the native renderer, e.g. style or tile parsing errors.
+mbgl.on('message', ({ severity, class: category, text }) => {
+  // Failed requests are already logged by upstreamLog, here they would repeat for every tile.
+  if (text.includes(': upstream ')) {
+    return;
+  }
+  if (severity === 'ERROR' || severity === 'WARNING') {
+    log[severity === 'ERROR' ? 'error' : 'warn'](text, { category });
+  }
+});
 
 function pool(style, options) {
   async function create() {
-    const map = new mbgl.Map(options);
-    await map.load(style);
-    return map;
+    try {
+      const map = new mbgl.Map(options);
+      await map.load(style);
+      return map;
+    } catch (err) {
+      // generic-pool retries a rejected create in an endless loop that blocks the whole process.
+      // Hand out the error as the resource instead, getStatic throws it.
+      return err instanceof Error ? err : new Error(String(err));
+    }
   }
 
   async function destroy(map) {
-    map.release();
+    if (!(map instanceof Error)) {
+      map.release();
+    }
     return true;
   }
 
@@ -31,11 +57,22 @@ function pool(style, options) {
   );
 }
 
-function mbglRequest(req, callback) {
+function mbglRequest(upstreamLog, req, callback) {
+  const startedAt = Date.now();
+
   const opts = {
     url: req.url,
     encoding: null,
     gzip: true,
+    maxAttempts: MAX_ATTEMPTS,
+    retryStrategy: (err, res) => {
+      const shouldRetry = request.RetryStrategies.HTTPOrNetworkError(err, res);
+      const attempt = (err || res || {}).attempts;
+      if (shouldRetry && attempt < MAX_ATTEMPTS) {
+        upstreamLog.retry(req, { err, statusCode: res && res.statusCode, attempt });
+      }
+      return shouldRetry;
+    },
   };
 
   const uri = url.parse(req.url);
@@ -43,29 +80,38 @@ function mbglRequest(req, callback) {
   if (uri.protocol === 'file:') {
     fs.readFile(decodeURI(uri.hostname + uri.pathname), (err, data) => {
       if (err) {
-        callback(err);
+        callback(upstreamLog.failed(req, { err, ms: Date.now() - startedAt }));
       } else {
+        upstreamLog.ok(req);
         const response = {};
         response.data = data;
         callback(null, response);
       }
     });
   } else {
+    const slowTimer = setTimeout(
+      () => upstreamLog.slow(req, Date.now() - startedAt),
+      SLOW_REQUEST_MS,
+    );
+
     request(opts, (err, res, body) => {
+      clearTimeout(slowTimer);
+      const ms = Date.now() - startedAt;
       const response = {};
 
       if (err) {
         // TODO: temporary hack to fix zero-size protobufs
         if (err.code === 'Z_BUF_ERROR') {
+          upstreamLog.empty(req, 'truncated gzip body');
           callback(null, { data: Buffer.alloc(0) });
         } else {
-          // eslint-disable-next-line no-console
-          console.error(err, opts);
-          callback(err);
+          callback(upstreamLog.failed(req, { err, attempts: err.attempts, ms }));
         }
       } else if (res === undefined) {
+        upstreamLog.empty(req, 'no response');
         callback(null, { data: Buffer.alloc(0) });
       } else if (res.statusCode === 200) {
+        upstreamLog.ok(req);
         if (res.headers.modified) {
           response.modified = new Date(res.headers.modified);
         }
@@ -80,6 +126,7 @@ function mbglRequest(req, callback) {
 
         callback(null, response);
       } else if (res.statusCode === 404) {
+        upstreamLog.notFound(req);
         if (res.headers.modified) {
           response.modified = new Date(res.headers.modified);
         }
@@ -94,7 +141,8 @@ function mbglRequest(req, callback) {
 
         callback(null, response);
       } else {
-        callback(new Error(body));
+        const { statusCode, attempts } = res;
+        callback(upstreamLog.failed(req, { statusCode, body, attempts, ms }));
       }
     });
   }
@@ -109,8 +157,11 @@ class GL {
     this._scale = options.query.scale || 1;
     this._bufferWidth = options.query.bufferWidth || 0;
 
+    const upstreamLog = createUpstreamLog(options.renderKey);
+    this.upstreamSummary = upstreamLog.summary;
+
     this._pool = pool(options.style, {
-      request: mbglRequest,
+      request: (req, done) => mbglRequest(upstreamLog, req, done),
       ratio: this._scale,
     });
 
@@ -140,6 +191,11 @@ class GL {
     };
     const map = await this._pool.acquire();
 
+    if (map instanceof Error) {
+      this._pool.destroy(map);
+      throw new Error(`Could not create the map: ${map.message}`);
+    }
+
     return new Promise((resolve, reject) => {
       // First cancel check before rendering the tile
       if (isCanceled()) {
@@ -148,6 +204,9 @@ class GL {
       } else {
         map.render(renderOptions, (err, data) => {
           if (err) {
+            // The map has to leave the pool, otherwise draining the pool waits for it forever and
+            // the failure is never reported.
+            this._pool.destroy(map);
             reject(err);
             return;
           }
@@ -187,7 +246,8 @@ class GL {
                     channels: 4,
                   },
                 });
-              });
+              })
+              .catch(reject);
           }
         });
       }
