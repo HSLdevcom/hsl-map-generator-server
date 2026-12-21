@@ -3,6 +3,9 @@ const sharp = require('sharp');
 const pEvery = require('p-every');
 const tileliveGl = require('./tileliveMapbox');
 const { CHANNELS, createSource, createTileInfo, createWorldFile } = require('./tileInfo');
+const { createLogger } = require('./logger');
+
+const log = createLogger('imageGenerator');
 
 tileliveGl.registerProtocols(tilelive);
 
@@ -19,16 +22,10 @@ function initGl(source) {
 }
 
 // Generates the tile and returns the image buffer (along with info) on completion,
-// or false if there was an issue like process cancellation,
+// or false if the process was cancelled. Throws if the rendering fails.
 async function generateTile(glInstance, options, isCanceled) {
   const opts = { ...options, format: 'raw' };
-  let generated;
-
-  try {
-    generated = await glInstance.getStatic.call(glInstance, opts, isCanceled);
-  } catch (err) {
-    return false;
-  }
+  const generated = await glInstance.getStatic.call(glInstance, opts, isCanceled);
 
   if (generated) {
     return {
@@ -79,10 +76,13 @@ async function createTile(buffer, glInstance, mapOptions, tileInfo, tileParams, 
  * Renders a map image
  * @param {Object} opts - Options passed to tilelive-gl
  * @param {Object} style - GL map style (optional)
+ * @param {Function} isCanceled - Returns true when the render should stop
+ * @param {number} renderKey - Identifies the render in the logs
  * @return {Object} - PNG map image stream
  */
-async function generate(opts, style, isCanceled) {
+async function generate(opts, style, isCanceled, renderKey) {
   const { source, options } = createSource(opts, style);
+  source.renderKey = renderKey;
 
   const tileInfo = createTileInfo(options);
   const worldFile = createWorldFile(tileInfo);
@@ -92,8 +92,7 @@ async function generate(opts, style, isCanceled) {
   try {
     glInstance = await initGl(source);
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.error('Failed initializing the Mapbox GL instance.');
+    log.error('Failed initializing the MapLibre GL instance', { error: err, key: renderKey });
     throw err;
   }
 
@@ -102,6 +101,7 @@ async function generate(opts, style, isCanceled) {
   // of the promises indicates if the tile was
   // successfully written to the buffer.
   const tilePromises = [];
+  const tileErrors = [];
 
   let tilesSucceeded = false;
   let buffer;
@@ -118,20 +118,24 @@ async function generate(opts, style, isCanceled) {
     // are false it means that the process was cancelled.
     for (const tileConfig of tileInfo.tiles) {
       const tilePromise = createTile(buffer, glInstance, options, tileInfo, tileConfig, isCanceled);
-      tilePromises.push(tilePromise);
+      tilePromises.push(
+        tilePromise.catch((err) => {
+          tileErrors.push(err);
+          return false;
+        }),
+      );
     }
 
-    try {
-      // Wait for all tiles to be written to the buffer. Make sure all createTile calls returned true.
-      tilesSucceeded = await pEvery(tilePromises, (success) => success === true);
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.log(err);
+    // Wait for all tiles to be written to the buffer. Make sure all createTile calls returned true.
+    tilesSucceeded = await pEvery(tilePromises, (success) => success === true);
+
+    if (tileErrors.length > 0) {
+      const messages = [...new Set(tileErrors.map((err) => err.message))].join('; ');
+      throw new Error(`Rendering failed: ${messages}`, { cause: tileErrors[0] });
     }
 
     // tilesSucceeded is false if some createTile calls returned false.
-    // This indicates either that the process was cancelled or some other
-    // error occured when generating the tile.
+    // This indicates that the process was cancelled.
     if (!tilesSucceeded || isCanceled()) {
       return false;
     }
@@ -139,10 +143,8 @@ async function generate(opts, style, isCanceled) {
     // Drain the mapbox-gl pool so that we don't leave zombie pools hanging around,
     // even if something above threw (e.g. buffer allocation failing for large images).
     await glInstance.clearPool();
+    log.info('Upstream requests', { requests: glInstance.upstreamSummary(), key: renderKey });
   }
-
-  // eslint-disable-next-line no-console
-  console.log('Tiles finished.');
 
   // Write the buffer to the PNG stream
 

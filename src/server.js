@@ -5,6 +5,16 @@ const cors = require('@koa/cors');
 const get = require('lodash/get');
 const PCancelable = require('p-cancelable');
 const stringHash = require('string-hash');
+const { version } = require('../package.json');
+const { createLogger } = require('./logger');
+
+const log = createLogger('generateImage');
+const serverLog = createLogger('server');
+
+// Log what brought the process down. This only observes, the process still exits.
+process.on('uncaughtExceptionMonitor', (err, origin) => {
+  serverLog.error('Process is crashing', { origin, error: err, stack: err && err.stack });
+});
 
 const app = new Koa();
 const router = new Router();
@@ -24,7 +34,7 @@ function createRenderKey(options, style) {
   return stringHash(JSON.stringify(options) + JSON.stringify(style));
 }
 
-function createRenderProcess(options, style) {
+function createRenderProcess(options, style, key) {
   // Create a cancelable promise.
   const process = new PCancelable((resolve, reject, onCancel) => {
     let canceled = false;
@@ -36,7 +46,7 @@ function createRenderProcess(options, style) {
     });
 
     // Kick off the render process and integrate the promise into the cancelable promise.
-    imageGenerator.generate(options, style, () => canceled).then(resolve, reject);
+    imageGenerator.generate(options, style, () => canceled, key).then(resolve, reject);
   });
 
   return process;
@@ -49,7 +59,7 @@ function getRenderProcess(options, style) {
 
   if (!process) {
     // Create a new process if none was found. This should happen in the vast majority of cases.
-    process = { promise: createRenderProcess(options, style), clients: 1 };
+    process = { promise: createRenderProcess(options, style, key), clients: 1 };
     // Remember this process under this key.
     processes.set(key, process);
   } else {
@@ -84,17 +94,33 @@ router.post('/generateImage', async (ctx) => {
   // 5 minutes timeout
   ctx.request.socket.setTimeout(5 * RENDER_TIMEOUT);
   let requestClosed = false;
+  const startedAt = Date.now();
 
   const { options, style } = ctx.request.body;
   const key = createRenderKey(options, style);
   const existing = processes.get(key);
 
-  // eslint-disable-next-line no-console
-  console.log(
-    `[generateImage] ${existing ? 'Joining existing' : 'New'} render — ` +
-      `${options.width}x${options.height} scale=${options.scale} zoom=${options.zoom} ` +
-      `center=[${options.center}] key=${key}`,
-  );
+  // Fields for the lines that end the request
+  const result = () => ({
+    ms: Date.now() - startedAt,
+    rssMb: Math.round(process.memoryUsage().rss / 1024 / 1024),
+    key,
+  });
+
+  log.info(existing ? 'Joining existing render' : 'New render', {
+    size: `${options.width}x${options.height}`,
+    scale: options.scale,
+    zoom: options.zoom,
+    center: options.center,
+    key,
+  });
+
+  // Covers both a client that gave up and the socket timeout above.
+  ctx.res.on('close', () => {
+    if (!ctx.res.writableFinished) {
+      log.warn('Connection closed before the response was sent', result());
+    }
+  });
 
   // Creates a new render process or finds one that is already started on this server.
   const processPromise = getRenderProcess(options, style);
@@ -110,8 +136,7 @@ router.post('/generateImage', async (ctx) => {
     // Await the promise to get the result
     processResult = await processPromise;
   } catch (err) {
-    // eslint-disable-next-line no-console
-    console.log(`[generateImage] Render failed — key=${key} error=${err.message}`);
+    log.error('Render failed', { error: err, ...result() });
     processResult = false;
   }
 
@@ -144,11 +169,9 @@ router.post('/generateImage', async (ctx) => {
           ctx.type = 'image/png';
           ctx.body = res; // Send the PNG stream to the client.
 
-          // eslint-disable-next-line no-console
-          console.log(`[generateImage] Done — key=${key}`);
+          log.info('Done', result());
         } else {
-          // eslint-disable-next-line no-console
-          console.log(`[generateImage] Render finished but request was closed — key=${key}`);
+          log.warn('Render finished but request was closed', result());
         }
 
         resolve(); // Resolve to tell Koa that you're done.
@@ -157,9 +180,9 @@ router.post('/generateImage', async (ctx) => {
         // Clean up the process from the map, we don't need these hanging around.
         removeRenderProcess(options, style);
 
-        // eslint-disable-next-line no-console
-        console.log(`[generateImage] Could not send response — key=${key} error=${err}`);
-        reject();
+        log.error('Could not send response', { error: err, ...result() });
+        // Koa ignores an empty rejection and would leave the client waiting.
+        reject(err);
       });
   });
 });
@@ -168,9 +191,20 @@ router.get('/health', async (ctx) => {
   ctx.status = 200;
 });
 
+// Errors thrown outside the render itself, e.g. an invalid or too large request body.
+app.on('error', (err, ctx) => {
+  serverLog.error('Request failed', {
+    method: ctx && ctx.method,
+    path: ctx && ctx.path,
+    status: err.status || 500,
+    error: err,
+    stack: err.status && err.status < 500 ? undefined : err.stack,
+  });
+});
+
 app
   .use(cors({ origin: '*' }))
   .use(bodyParser({ jsonLimit: '50mb' }))
   .use(router.routes())
   .use(router.allowedMethods())
-  .listen(PORT, () => console.log(`Listening at port ${PORT}`)); // eslint-disable-line no-console
+  .listen(PORT, () => serverLog.info('Listening', { port: PORT, version }));
