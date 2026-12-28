@@ -3,7 +3,7 @@
 # Ubuntu 24.04: it needs GLIBC_2.38, GLIBCXX_3.4.32, libicu*.so.74 and libjpeg.so.8.
 # The HSL base image is Debian bookworm (glibc 2.36, GLIBCXX_3.4.30, ICU 72, libjpeg62),
 # so the renderer cannot load there.
-FROM hsldevcom/infodevops-docker-base-images:1.1.0-24-node AS node
+FROM hsldevcom/infodevops-docker-base-images:1-24-node AS node
 
 FROM ubuntu:24.04 AS production
 
